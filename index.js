@@ -22,118 +22,87 @@ const s3 = new S3Client({
   forcePathStyle: true,
 });
 
-// Health check
 app.get("/health", (req, res) => res.json({ status: "ok" }));
 
-// Merge tracks endpoint
-app.post("/merge", async (req, res) => {
-  // Auth check
+// Convertit un fichier WAV en MP3 128kbps et retourne une presigned URL
+app.post("/convert", async (req, res) => {
   const key = req.headers["x-internal-key"];
   if (key !== process.env.INTERNAL_API_KEY) {
     return res.status(401).json({ error: "Non autorisé" });
   }
 
-  const { keys, userId } = req.body;
-  if (!keys || !Array.isArray(keys) || keys.length < 2) {
-    return res.status(400).json({ error: "Au moins 2 fichiers requis" });
-  }
+  const { r2Key, userId } = req.body;
+  if (!r2Key) return res.status(400).json({ error: "r2Key manquant" });
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "frameslate-"));
-  const localFiles = [];
+  const localInput = path.join(tmpDir, "input" + path.extname(r2Key) || ".wav");
+  const localOutput = path.join(tmpDir, "output.mp3");
 
   try {
-    console.log(`Merging ${keys.length} tracks for user ${userId}`);
+    console.log(`Converting ${r2Key} to MP3...`);
 
-    // 1. Télécharger chaque fichier depuis R2
-    for (let i = 0; i < keys.length; i++) {
-      const r2Key = keys[i];
-      const localPath = path.join(tmpDir, `track_${i}${path.extname(r2Key) || ".wav"}`);
+    // 1. Télécharger depuis R2
+    const getCommand = new GetObjectCommand({
+      Bucket: process.env.CLOUDFLARE_R2_BUCKET,
+      Key: r2Key,
+    });
+    const response = await s3.send(getCommand);
+    await pipeline(response.Body, fs.createWriteStream(localInput));
+    console.log(`Downloaded ${r2Key}`);
 
-      console.log(`Downloading track ${i + 1}/${keys.length}: ${r2Key}`);
-
-      const command = new GetObjectCommand({
-        Bucket: process.env.CLOUDFLARE_R2_BUCKET,
-        Key: r2Key,
-      });
-
-      const response = await s3.send(command);
-      const writeStream = fs.createWriteStream(localPath);
-      await pipeline(response.Body, writeStream);
-      localFiles.push(localPath);
-      console.log(`Track ${i + 1} downloaded: ${localPath}`);
-    }
-
-    // 2. Fusionner avec FFmpeg en multicanal
-    const outputPath = path.join(tmpDir, "merged.wav");
-    console.log("Merging tracks with FFmpeg...");
-
+    // 2. Convertir en MP3 128kbps mono (suffisant pour transcription)
     await new Promise((resolve, reject) => {
-      const cmd = ffmpeg();
-
-      // Ajouter chaque piste comme input
-      localFiles.forEach(f => cmd.input(f));
-
-      // Construire le filtre amerge pour fusion multicanal
-      const filterInputs = localFiles.map((_, i) => `[${i}:a]`).join("");
-      const mergeFilter = `${filterInputs}amerge=inputs=${localFiles.length}[aout]`;
-
-      cmd
-        .complexFilter(mergeFilter, "aout")
-        .audioChannels(localFiles.length)
-        .audioFrequency(44100)
-        .audioCodec("pcm_s16le")
-        .format("wav")
-        .output(outputPath)
-        .on("start", cmd => console.log("FFmpeg started:", cmd))
-        .on("progress", p => console.log(`FFmpeg progress: ${Math.round(p.percent || 0)}%`))
+      ffmpeg(localInput)
+        .audioCodec("libmp3lame")
+        .audioBitrate(128)
+        .audioChannels(1)
+        .audioFrequency(16000)
+        .format("mp3")
+        .output(localOutput)
+        .on("start", cmd => console.log("FFmpeg:", cmd))
         .on("end", resolve)
         .on("error", reject)
         .run();
     });
 
-    console.log("Merge complete, uploading to R2...");
+    console.log(`Converted to MP3`);
 
-    // 3. Uploader le fichier fusionné vers R2
-    const mergedKey = `${userId}/${Date.now()}-merged.wav`;
-    const fileBuffer = fs.readFileSync(outputPath);
+    // 3. Uploader le MP3 vers R2
+    const mp3Key = r2Key.replace(/\.[^.]+$/, "") + "_converted.mp3";
+    const mp3Buffer = fs.readFileSync(localOutput);
 
     await s3.send(new PutObjectCommand({
       Bucket: process.env.CLOUDFLARE_R2_BUCKET,
-      Key: mergedKey,
-      Body: fileBuffer,
-      ContentType: "audio/wav",
+      Key: mp3Key,
+      Body: mp3Buffer,
+      ContentType: "audio/mpeg",
     }));
 
-    // 4. Générer une presigned GET URL pour AssemblyAI
-    const getCommand = new GetObjectCommand({
+    // 4. Générer presigned URL pour AssemblyAI
+    const signedUrl = await getSignedUrl(s3, new GetObjectCommand({
       Bucket: process.env.CLOUDFLARE_R2_BUCKET,
-      Key: mergedKey,
-    });
-    const mergedUrl = await getSignedUrl(s3, getCommand, { expiresIn: 7200 });
+      Key: mp3Key,
+    }), { expiresIn: 7200 });
 
-    console.log(`Merge done. Key: ${mergedKey}`);
-
-    res.json({
-      mergedKey,
-      mergedUrl,
-      channels: localFiles.length,
-    });
+    console.log(`Done: ${mp3Key}`);
+    res.json({ mp3Key, mp3Url: signedUrl });
 
   } catch (error) {
-    console.error("Merge error:", error);
+    console.error("Convert error:", error);
     res.status(500).json({ error: error.message });
   } finally {
-    // Nettoyage des fichiers temporaires
     try {
-      localFiles.forEach(f => fs.existsSync(f) && fs.unlinkSync(f));
-      const outputPath = path.join(tmpDir, "merged.wav");
-      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
+      if (fs.existsSync(localInput)) fs.unlinkSync(localInput);
+      if (fs.existsSync(localOutput)) fs.unlinkSync(localOutput);
       fs.rmdirSync(tmpDir);
     } catch (e) {
       console.error("Cleanup error:", e);
     }
   }
 });
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`FrameSlate worker running on port ${PORT}`));
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`FrameSlate worker running on port ${PORT}`));
